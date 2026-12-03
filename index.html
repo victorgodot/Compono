@@ -172,6 +172,10 @@ body.land .sheet{border-radius:16px;max-height:92%;width:min(640px,92%)}
 @keyframes up{from{transform:translateY(40px);opacity:.3}}
 @keyframes fade{from{opacity:0}}
 
+.pad{display:block;width:100%;height:132px;margin:12px 0 6px;border-radius:16px;border:1px solid var(--line);background:var(--paper2);font-size:18px;color:var(--muted);touch-action:none;font-style:italic}
+.pad.hit{background:var(--rootSoft);border-color:var(--root)}
+.big2{font-size:20px;min-width:78px;text-align:center;font-variant-numeric:lining-nums tabular-nums}
+
 </style>
 </head>
 <body class="port">
@@ -348,7 +352,7 @@ function stylePat(st){const p=blankPat();for(const k in st.p)p[k]=P16(st.p[k]);r
 // fill for the last bar of the loop
 const FILL={k:P16('X.......x.......'),s:P16('....X...x.xxXxXX'),c:P16('............X...'),h:P16('X.x.X.x.........'),o:P16('................'),r:P16('................')};
 
-const SETDEF={vel:'pos',countIn:1,metro:'rec',metroVol:0.7,nudge:0,labels:'c',guideChord:true,guideScale:true,
+const SETDEF={vel:'pos',countIn:1,metro:'rec',metroVol:0.7,lat:0,labels:'c',guideChord:true,guideScale:true,
  low:{harmony:48,melody:60},harmMode:'live',recMode:'replace',step:'harmony',kbRows:'auto'};
 const S={settings:JSON.parse(JSON.stringify(SETDEF)),sel:{bar:0,i:0},cursor:0,pressed:new Set(),scales:[],dirty:false};
 let song=null;
@@ -405,7 +409,8 @@ function saveSoon(){clearTimeout(saveT);saveT=setTimeout(()=>saveSong(),500)}
 function loadSong(id){const o=lsGet(LS.song(id));return o?fixSong(o):null}
 function deleteSong(id){try{localStorage.removeItem(LS.song(id))}catch(e){}lsSet(LS.idx,songIndex().filter(e=>e.id!==id))}
 function restoreAll(){
- const st=lsGet(LS.set);if(st)S.settings=Object.assign(JSON.parse(JSON.stringify(SETDEF)),st,{low:Object.assign({},SETDEF.low,st.low||{})});
+ const st=lsGet(LS.set);if(st){S.settings=Object.assign(JSON.parse(JSON.stringify(SETDEF)),st,{low:Object.assign({},SETDEF.low,st.low||{})});
+  delete S.settings.nudge}   // the 1.0 timing slider is not carried over: run the timing test instead
  const cur=lsGet(LS.cur);song=(cur&&loadSong(cur))||newSong();
  const sc=lsGet(LS.scales);S.scales=Array.isArray(sc)?sc:[];
 }
@@ -490,12 +495,18 @@ function makeIR(ac){
   for(let i=0;i<len;i++){const t=i/sr,k=0.38-0.3*Math.min(1,t/1.5);lp+=(rnd()-lp)*k;d[i]=t<0.014?0:lp*Math.exp(-t*3.6)*0.85}}
  return b;
 }
+// Safety stage on the master: linear up to -4.4 dBFS, then a smooth curve that never passes 0 dBFS.
+// A WaveShaper adds no delay; a DynamicsCompressor would add 6 ms to every note you play.
+let CLIP=null;
+function clipCurve(){if(CLIP)return CLIP;const n=4096,c=new Float32Array(n);
+ for(let i=0;i<n;i++){const x=(i/(n-1)*2-1)*2,a=Math.abs(x),y=a<=0.6?a:0.6+0.4*Math.tanh((a-0.6)/0.4);c[i]=Math.sign(x)*Math.min(1,y)}
+ return CLIP=c}
 function makeGraph(ac){
  const g={ac,parts:{}};
- g.master=ac.createGain();g.master.gain.value=0.6;
- const comp=ac.createDynamicsCompressor();comp.threshold.value=-10;comp.knee.value=6;comp.ratio.value=2.5;comp.attack.value=0.008;comp.release.value=0.25;
- const lim=ac.createDynamicsCompressor();lim.threshold.value=-1.5;lim.knee.value=0;lim.ratio.value=20;lim.attack.value=0.002;lim.release.value=0.15;
- g.master.connect(comp);comp.connect(lim);lim.connect(ac.destination);
+ g.master=ac.createGain();g.master.gain.value=0.8;
+ const pre=ac.createGain();pre.gain.value=0.5;
+ const sh=ac.createWaveShaper();sh.curve=clipCurve();sh.oversample='none';
+ g.master.connect(pre);pre.connect(sh);sh.connect(ac.destination);g.pre=pre;
  g.revIn=ac.createGain();
  try{g.rev=ac.createConvolver();g.rev.buffer=makeIR(ac);g.revIn.connect(g.rev);g.rev.connect(g.master)}catch(e){}
  for(const p of ['chords','melody','drums']){
@@ -507,7 +518,7 @@ function makeGraph(ac){
    b.lfo.connect(b.ad);b.ad.connect(b.trem.gain);if(b.pan){b.lfo.connect(b.pd);b.pd.connect(b.pan.pan)}b.lfo.start(0)}
   g.parts[p]=b;
  }
- g.click=ac.createGain();g.click.connect(lim);
+ g.click=ac.createGain();g.click.connect(pre);
  return g;
 }
 // volumes, mute/solo, tremolo and reverb sends; opts.only renders a single part (stems)
@@ -738,7 +749,7 @@ function heardAt(e){
 function recEarly(part){const q=qBeats(song.parts[part].q);return q?q/2:0.06}
 function recNoteOn(m,v,e){
  const R=T.rec;if(!R||!T.playing)return null;
- const L=LB(),b=(heardAt(e)-S.settings.nudge/1000-T.t0)/spb(),early=recEarly(R.part);
+ const L=LB(),b=(heardAt(e)-S.settings.lat/1000-T.t0)/spb(),early=recEarly(R.part);
  if(b+early<R.startB)return null;
  const n=Math.floor((b+early)/L);
  const tok={m,v,n,b:b-n*L,abs:b,R};R.held.add(tok);R.count++;
@@ -746,7 +757,7 @@ function recNoteOn(m,v,e){
 }
 function recNoteOff(tok,ctxTime){
  const R=tok.R;if(!R.held.has(tok))return;R.held.delete(tok);
- const L=LB(),end=(ctxTime-S.settings.nudge/1000-T.t0)/spb();
+ const L=LB(),end=(ctxTime-S.settings.lat/1000-T.t0)/spb();
  const note={m:tok.m,t:r4(tok.b),d:r4(clamp(end-tok.abs,0.03,L)),v:r4(tok.v)};
  if(!R.passes.has(tok.n))R.passes.set(tok.n,[]);
  R.passes.get(tok.n).push(note);
@@ -776,6 +787,19 @@ function recFinish(){
  changed('rec');toast(msg);
 }
 // what the grid shows of the pass being recorded right now
+// Latency correction: how far after the beat your notes arrive. A higher value places recorded notes earlier.
+// Changing it also moves the notes already played live in this idea (chords built bar by bar stay put).
+function setLatency(ms,retro){
+ ms=clamp(Math.round(ms),-100,400);const old=S.settings.lat||0;if(ms===old)return 0;
+ S.settings.lat=ms;saveSettings();
+ if(!retro)return 0;
+ const db=(ms-old)/1000/spb(),json=JSON.stringify(song);let moved=0;
+ for(const p of PARTS){const P=song.parts[p];
+  for(const n of P.notes)if(!n.s){n.t=r4(n.t-db);moved++}
+  for(const tk of P.takes)for(const n of tk.notes)if(!n.s)n.t=r4(n.t-db)}
+ if(moved){pushUndo(json);changed('timing')}
+ return moved;
+}
 function recView(){
  const R=T.rec;if(!R||!AC)return [];
  const L=LB(),b=beatAt(heardTime()),n=Math.floor(b/L),out=[];
@@ -1279,16 +1303,83 @@ function drumsSheet(){
   else if(k==='sg'){song.swingGrid=+a;changed('groove')}
   draw();renderTop()});
 }
+function latHTML(){const v=S.settings.lat;return `<h3>Latency correction</h3>
+ <p class="small muted">The delay between your touch and the beat you hear. Compono takes it off every note you record, and changing it also moves the notes you already played in this idea.</p>
+ <div class="row"><button class="b" data-s="lat:-10" aria-label="10 ms less">−10</button><span class="big2">${v} ms</span><button class="b" data-s="lat:10" aria-label="10 ms more">+10</button><button class="b on" data-s="lattest">Timing test…</button></div>
+ <p class="small muted">Notes land late? Raise it. Early? Lower it. The test measures it for you.</p>`}
+function latClick(s,sh,redraw){
+ if(s==='lattest'){sh.close();timingTest();return true}
+ if(s.startsWith('lat:')){const d=+s.slice(4),moved=setLatency(S.settings.lat+d,true);
+  toast('Latency correction '+S.settings.lat+' ms'+(moved?' · '+moved+' notes moved '+(d>0?'earlier':'later'):''));redraw();return true}
+ return false}
+// Tap along with a click; the median offset of the taps is the latency of this phone, these headphones and these hands.
+function timingTest(){
+ const ac=audio();if(!ac)return;
+ if(T.playing)stop();
+ const BPM=80,sp=60/BPM,COUNT=4,N=12;
+ let t0=0,taps=[],run=false,endT=null,raf=0;
+ const sh=openSheet('Timing test','',{onClose(){run=false;clearTimeout(endT);cancelAnimationFrame(raf)}});
+ const devLat=()=>Math.round((((AC&&AC.outputLatency)||0)||((AC&&AC.baseLatency)||0))*1000);
+ const intro=msg=>{sh.set(`<p>Tap the pad on every click, the way you would play a note. Four clicks count you in; then tap along with the next twelve.</p>
+  <button class="pad" id="ttPad">tap here</button>
+  <p class="small muted" id="ttMsg">${msg||'Use the headphones or speaker you record with: their delay is part of what is measured.'}</p>
+  <div class="row" style="justify-content:center"><button class="b on" data-s="go">Start</button></div>`);wirePad()};
+ const median=a=>{const b=a.slice().sort((x,y)=>x-y),n=b.length;return n%2?b[(n-1)/2]:(b[n/2-1]+b[n/2])/2};
+ function wirePad(){
+  const pad=$('#ttPad',sh.body);if(!pad)return;
+  const hit=e=>{const ac2=audio();if(!ac2)return;
+   voiceStart(G,'melody',72,0.72,ac2.currentTime+0.002,0.2);
+   pad.classList.add('hit');setTimeout(()=>pad.classList.remove('hit'),110);
+   if(!run)return;
+   const b=(heardAt(e)-t0)/sp,k=Math.round(b);
+   if(k<COUNT||k>=COUNT+N)return;
+   taps.push((b-k)*sp*1000);
+   const m=$('#ttMsg',sh.body);if(m)m.textContent=taps.length+' of '+N;
+  };
+  pad.addEventListener('touchstart',e=>{e.preventDefault();hit(e)},{passive:false});
+  pad.addEventListener('touchend',e=>{e.preventDefault();unlock()},{passive:false});
+  pad.addEventListener('pointerdown',e=>{if(e.pointerType==='mouse')hit(e)});
+ }
+ function start(){
+  const ac2=audio();if(!ac2)return;applyMix(G);
+  taps=[];run=true;t0=ac2.currentTime+0.4;
+  for(let i=0;i<COUNT+N;i++)clickAt(G,t0+i*sp,i%4===0);
+  const go=$('[data-s="go"]',sh.body);if(go)go.remove();
+  const m=$('#ttMsg',sh.body);
+  const loop=()=>{if(!run)return;const b=(heardTime()-t0)/sp;if(m&&!taps.length)m.textContent=b<0?'listen…':b<COUNT?'count-in '+(Math.floor(b)+1):'tap along';raf=requestAnimationFrame(loop)};loop();
+  endT=setTimeout(finish,((COUNT+N)*sp+0.9)*1000);
+ }
+ function finish(){
+  run=false;cancelAnimationFrame(raf);
+  if(taps.length<6){intro('Only '+taps.length+' taps were counted. After the four count-in clicks, tap on every click, then try again.');return}
+  const med=median(taps),mad=median(taps.map(x=>Math.abs(x-med)));
+  if(mad>45){intro('Your taps were uneven (about ±'+Math.round(mad)+' ms), so the result would not be reliable. Try again, as steadily as you can.');return}
+  const v=Math.round(med/5)*5,dl=devLat();
+  sh.set(`<div class="big">${v} ms</div>
+   <p>Your taps reached Compono ${v>=0?v+' ms after':(-v)+' ms before'} the click you heard, steady to within about ±${Math.round(mad)} ms.</p>
+   ${dl>=70?`<p class="small">Your audio output reports ${dl} ms of delay on its own. That much usually means Bluetooth headphones or a Bluetooth speaker; wired headphones or the phone’s own speaker respond much faster.</p>`:''}
+   <div class="row"><button class="b on" data-s="use">Use ${v} ms</button><button class="b" data-s="again">Try again</button></div>
+   <p class="small muted">Now set to ${S.settings.lat} ms. The new value also moves the notes already recorded in this idea by the difference.</p>`);
+  sh.res=v;
+ }
+ intro();
+ sh.body.addEventListener('click',e=>{const b=e.target.closest('[data-s]');if(!b)return;const k=b.dataset.s;
+  if(k==='go')start();
+  else if(k==='again'){intro();}
+  else if(k==='use'){const v=sh.res,moved=setLatency(v,true);sh.close();toast('Latency correction '+v+' ms'+(moved?' · '+moved+' recorded notes moved':''),3000)}});
+}
 function qSheet(part){
  const Pp=song.parts[part];
- const sh=openSheet('Quantize · '+(part==='chords'?'chords':'melody'),'');
- const draw=()=>sh.set(`<div class="chips">${QOPTS.map(([k,l])=>`<button class="chip ${Pp.q===k?'on':''}" data-s="${k}">${l}</button>`).join('')}</div>
+ const sh=openSheet('Timing · '+(part==='chords'?'chords':'melody'),'');
+ const draw=()=>sh.set(`<h3>Quantize</h3><div class="chips">${QOPTS.map(([k,l])=>`<button class="chip ${Pp.q===k?'on':''}" data-s="${k}">${l}</button>`).join('')}</div>
   <p class="small muted">Notes snap to the nearest line of this grid when they play and when you export. What you actually played is kept, so you can change this at any time, even back to Off.</p>
   <h3>Swing · the whole idea</h3><div class="row"><div class="seg">${[0,54,58,62,66].map(v=>`<button data-s="sw:${v}" class="${song.swing===v?'on':''}">${v?v+'%':'straight'}</button>`).join('')}</div>
   <div class="seg"><button data-s="sg:8" class="${song.swingGrid===8?'on':''}">8ths</button><button data-s="sg:16" class="${song.swingGrid!==8?'on':''}">16ths</button></div></div>
-  <p class="small muted">Swing delays every other ${song.swingGrid===8?'8th':'16th'} note, in the drums and in quantized notes alike.</p>`);
+  <p class="small muted">Swing delays every other ${song.swingGrid===8?'8th':'16th'} note, in the drums and in quantized notes alike.</p>
+  ${latHTML()}`);
  draw();
  sh.body.addEventListener('click',e=>{const b=e.target.closest('[data-s]');if(!b)return;const s=b.dataset.s;
+  if(latClick(s,sh,draw))return;
   if(s.startsWith('sw:'))song.swing=+s.slice(3);else if(s.startsWith('sg:'))song.swingGrid=+s.slice(3);else{snap();Pp.q=s}
   changed('q');draw()});
 }
@@ -1351,11 +1442,12 @@ function helpHTML(){return `<ol class="help">
  <li><b>Mix.</b> Choose Rhodes or Wurlitzer for each part, balance the levels, then export. MIDI carries the notes to your DAW, on three tracks; WAV is the sound itself, and stems give one file per part.</li>
  <li>Touch nearer the front of a key to play louder, nearer the back for softer. ‹ › beside the keys move them by octaves. Undo and redo are always there.</li>
  <li>Quantize snaps notes to the grid as they play, but your own timing is kept underneath, so you can change it later.</li>
+ <li>If recorded notes land late, run the <i>Timing test</i> (under <i>quantize</i>, or here in the menu): you tap along with a click, and Compono measures the delay of your phone and headphones and corrects for it, including in what you have already recorded.</li>
  <li>No sound? Turn the volume up; on older iOS, also check the silent switch. For full screen, open the page in Safari and choose Share → Add to Home Screen.</li></ol>`}
 function aboutHTML(){return `<p class="credit"><b>Rhodes:</b> samples from <i>jRhodes3d</i> by Jeff Learman, a 1977 Rhodes Mark I Stage 73, CC BY 4.0 — <a href="https://github.com/sfzinstruments/jlearman.jRhodes3d" target="_blank" rel="noopener">github.com/sfzinstruments/jlearman.jRhodes3d</a>. He places music made with them in the public domain.</p>
  <p class="credit"><b>Wurlitzer:</b> samples of a Wurlitzer EP200 by Greg Sullivan, SFZ mapping by kinwie, CC BY 3.0 — <a href="https://github.com/sfzinstruments/GregSullivan.E-Pianos" target="_blank" rel="noopener">github.com/sfzinstruments/GregSullivan.E-Pianos</a>.</p>
  <p class="credit">For Compono the recordings were trimmed, retuned to A = 440 Hz and given sustain loops. The 808 drums and the click are synthesised in the browser.</p>
- <p class="credit">Compono 1.0 · <i>compono</i>, Latin: I put together, I compose.</p>`}
+ <p class="credit">Compono 1.1 · <i>compono</i>, Latin: I put together, I compose.</p>`}
 function listHTML(){const idx=songIndex();if(!idx.length)return '<p class="small muted">Your ideas will appear here.</p>';
  return idx.map(e=>`<div class="it ${e.id===song.id?'cur':''}"><button class="main" data-s="open:${e.id}"><span class="n">${esc(e.name||'Untitled idea')}</span><span class="s">${new Date(e.updated).toLocaleDateString(undefined,{day:'numeric',month:'short'})} · ${e.bpm} bpm · ${e.bars} bars${e.ch?' · '+esc(e.ch):''}</span></button></div>`).join('')}
 function menuSheet(){
@@ -1369,16 +1461,15 @@ function menuSheet(){
   <div class="row"><button class="b" data-s="bexp">${ic('share')} Export backup</button><button class="b" data-s="bimp">Import backup</button><input type="file" id="bImp" accept=".json,application/json,text/plain" hidden></div>
   <h3>Touch</h3><div class="chips">${[['pos','Where you touch'],['soft','Always soft'],['med','Always medium'],['hard','Always hard']].map(([k,l])=>`<button class="chip ${st.vel===k?'on':''}" data-s="vel:${k}">${l}</button>`).join('')}</div>
   <h3>Names on the keys</h3><div class="chips">${[['c','C only'],['all','All white keys'],['none','None']].map(([k,l])=>`<button class="chip ${st.labels===k?'on':''}" data-s="lab:${k}">${l}</button>`).join('')}</div>
-  <h3>Recording timing</h3><p class="small muted">If recorded notes land consistently late or early, nudge them here.</p>
-  <div class="row"><input type="range" min="-80" max="80" step="5" value="${st.nudge}" id="mNudge" style="width:200px"><span id="mNv" class="small">${st.nudge>0?'+':''}${st.nudge} ms</span></div>
+  ${latHTML()}
   <h3>Help</h3>${helpHTML()}
   <h3>Sounds</h3>${aboutHTML()}`);
   $('#mName',sh.body).addEventListener('input',e=>{song.name=e.target.value;saveSoon();renderTop()});
-  $('#mNudge',sh.body).addEventListener('input',e=>{st.nudge=+e.target.value;$('#mNv',sh.body).textContent=(st.nudge>0?'+':'')+st.nudge+' ms';saveSettings()});
   $('#bImp',sh.body).addEventListener('change',async ev=>{const f=ev.target.files[0];if(!f)return;importBackup(await f.text());draw()});
  };
  draw();
  sh.body.addEventListener('click',async e=>{const b=e.target.closest('[data-s]');if(!b)return;const s=b.dataset.s,i=s.indexOf(':'),k=i<0?s:s.slice(0,i),v=i<0?'':s.slice(i+1);
+  if(latClick(s,sh,draw))return;
   if(k==='new'){stop();saveSong();song=newSong();UNDO.length=0;REDO.length=0;S.sel={bar:0,i:0};S.cursor=0;S.settings.step='harmony';saveSettings();changed('load');sh.close();toast('New idea: start with the chords');return}
   if(k==='dup'){stop();saveSong(true);const c=JSON.parse(JSON.stringify(song));c.id=newId();c.name=(song.name||'Untitled idea')+' (copy)';c.created=Date.now();song=fixSong(c);saveSong(true);changed('load');draw();toast('Duplicated');return}
   if(k==='del'){if(!confirm('Delete “'+(song.name||'Untitled idea')+'”? This cannot be undone.'))return;stop();deleteSong(song.id);const idx=songIndex();song=(idx[0]&&loadSong(idx[0].id))||newSong();UNDO.length=0;REDO.length=0;changed('load');draw();return}
