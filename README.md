@@ -1,0 +1,2 @@
+# Compono
+Composer’s companion
